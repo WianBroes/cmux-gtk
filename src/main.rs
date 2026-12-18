@@ -4,6 +4,7 @@ use std::ffi::CString;
 
 mod agent_activity;
 mod agent_icon;
+mod agent_shims;
 mod agent_resume;
 mod app_state;
 mod bounded_json;

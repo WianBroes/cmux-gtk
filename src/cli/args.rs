@@ -170,6 +170,17 @@ pub enum Commands {
         #[arg(long, conflicts_with = "focus")]
         no_focus: bool,
     },
+    /// Run Codex with its hooks bound to this terminal (target of the `codex` shim)
+    #[command(
+        name = "codex-wrapper",
+        hide = true,
+        disable_help_flag = true,
+        disable_version_flag = true
+    )]
+    CodexWrapper {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Keep terminal processes alive across cmux quit, crash and update with a private tmux server
     #[command(name = "local-tmux")]
     LocalTmux {

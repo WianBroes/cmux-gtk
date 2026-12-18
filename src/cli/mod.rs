@@ -14,6 +14,7 @@ use cmux_platform::discovery;
 #[path = "../agent_resume.rs"]
 mod agent_resume;
 pub mod format;
+mod codex_wrapper;
 mod hooks;
 mod local_tmux;
 #[path = "../mobile.rs"]
@@ -178,6 +179,9 @@ pub fn run(mut cli: Cli) -> Result<(), CliError> {
     {
         return run_config(&args::ConfigCommands::Path, cli.json);
     }
+    if let Commands::CodexWrapper { args } = &cli.command {
+        return codex_wrapper::run(args);
+    }
     if let Commands::LocalTmux { command } = &cli.command {
         return local_tmux::run(command, explicit_socket.as_deref());
     }
@@ -241,6 +245,15 @@ pub fn run(mut cli: Cli) -> Result<(), CliError> {
     // Global agent settings also run outside cmux; only implicit, context-free hooks are skipped.
     // An explicit socket is still contacted; a dead one fails open at connect time below.
     if agent_hook && std::env::var_os("CMUX_SURFACE_ID").is_none() && explicit_socket.is_none() {
+        return Ok(());
+    }
+    if matches!(
+        &cli.command,
+        Commands::Hooks {
+            command: args::HookCommands::Codex { .. }
+        }
+    ) && codex_wrapper::under_codex_daemon()
+    {
         return Ok(());
     }
     if matches!(cli.command, Commands::Update) {
@@ -1855,6 +1868,7 @@ fn command_to_rpc(cmd: &Commands) -> (&'static str, serde_json::Value) {
         },
         Commands::Hooks { .. } => unreachable!("hooks are handled before ordinary RPC dispatch"),
         Commands::Restore { .. } => unreachable!("restore executes in the caller terminal"),
+        Commands::CodexWrapper { .. } => unreachable!("codex-wrapper runs before socket dispatch"),
         Commands::LocalTmux { .. } | Commands::Tmux { .. } => {
             unreachable!("local-tmux runs before socket dispatch")
         }

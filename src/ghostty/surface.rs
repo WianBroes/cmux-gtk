@@ -124,8 +124,33 @@ fn initialize_surface(
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
+        // Local terminals (Manual surfaces are SSH bridges) get the `codex` shim ahead on PATH.
+        let shims = if identity.is_some() && !matches!(init.io_mode, SurfaceIoMode::Manual { .. }) {
+            let inherited = |key: &str| {
+                let configured = match &init.io_mode {
+                    SurfaceIoMode::Configured { environment, .. } => environment
+                        .iter()
+                        .find(|(name, _)| name.as_str() == key)
+                        .map(|(_, value)| value.clone()),
+                    _ => None,
+                };
+                configured.or_else(|| std::env::var(key).ok())
+            };
+            crate::agent_shims::environment(
+                inherited("PATH").as_deref(),
+                inherited("PROMPT_COMMAND").as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
         let environment_strings: Vec<_> = overrides
             .into_iter()
+            .chain(shims.into_iter().filter_map(|(key, value)| {
+                Some((
+                    std::ffi::CString::new(key).ok()?,
+                    std::ffi::CString::new(value).ok()?,
+                ))
+            }))
             .chain(
                 identity
                     .into_iter()
