@@ -1134,9 +1134,10 @@ async fn chat_call(
                 .ok_or_else(|| failure("not_found", "Image unavailable"))
         }
         "mobile.chat.history" => {
-            let path = terminal
-                .transcript()
-                .ok_or_else(|| failure("not_found", "Transcript not found"))?;
+            // The agent creates its transcript on the first prompt: until then, an empty chat.
+            let Some(path) = terminal.transcript() else {
+                return Ok(json!({"messages": [], "has_more": false}));
+            };
             let before = params["before_seq"].as_i64();
             let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
             tokio::task::spawn_blocking(move || {
@@ -1249,6 +1250,8 @@ async fn stream_chat_events(
             };
             if chat.path.is_none() {
                 chat.path = chat.terminal.transcript();
+                // Nothing on disk to catch up with: whatever the file holds later is news.
+                chat.caught_up |= chat.path.is_none();
             }
             if let Some(path) = chat.path.clone() {
                 let mut transcript = std::mem::take(&mut chat.transcript);

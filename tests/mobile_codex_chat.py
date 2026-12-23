@@ -119,6 +119,52 @@ def main():
             assert "suite" in str(event), event
             print("PASS sessions, history, send + Enter, live update")
 
+            # Claude creates its transcript on the first prompt, not at launch.
+            claude = str(uuid.uuid4())
+            app.cli(
+                "raw",
+                "surface.resume.set",
+                "--params",
+                json.dumps(
+                    dict(
+                        surface_id=surface,
+                        command="claude --resume " + claude,
+                        kind="claude",
+                        checkpoint_id=claude,
+                        cwd=tmp,
+                    )
+                ),
+                "--json",
+            )
+            s.settimeout(10)
+            event = read()
+            while event["payload"]["session_id"] != claude:
+                event = read()
+            time.sleep(1)
+            page = call("chat.history", session_id=claude)
+            assert page["messages"] == [] and page["has_more"] is False, page
+            print("PASS empty history before the first prompt")
+            projects = root / ".claude/projects/new"
+            projects.mkdir(parents=True)
+            draft = projects / "draft"
+            draft.write_text(
+                json.dumps(
+                    dict(
+                        type="user",
+                        uuid=str(uuid.uuid4()),
+                        timestamp="2026-12-23T12:00:00Z",
+                        message=dict(role="user", content="premier message"),
+                    )
+                )
+                + "\n"
+            )
+            draft.rename(projects / f"{claude}.jsonl")
+            event = read()
+            while event["payload"]["event"]["event"] != "appended":
+                event = read()
+            assert "premier message" in str(event), event
+            print("PASS first prompt reaches an open chat")
+
 
 if __name__ == "__main__":
     main()
