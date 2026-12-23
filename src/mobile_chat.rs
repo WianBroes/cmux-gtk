@@ -867,7 +867,8 @@ mod tests {
 fn generated_images(root: &Value) -> impl Iterator<Item = &str> {
     let item = &root["payload"];
     let parts = item["output"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let generated = root["type"] == "response_item" && item["type"] == "function_call_output"
+    let generated = root["type"] == "response_item"
+        && matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output"))
         && parts.iter().any(|part| part["type"] == "input_text"
             && part["text"].as_str().is_some_and(|s| s.starts_with("Generated images are saved to ")));
     parts.iter().filter(move |p| generated && p["type"] == "input_image")
@@ -912,8 +913,14 @@ mod codex_mobile_tests {
     #[test]
     fn only_generated_pngs_have_a_card() {
         let mut transcript = ChatTranscript::for_agent("codex");
-        for (marker, count) in [("screenshot", 0), ("Generated images are saved to example", 1)] {
-            let item = json!({"type":"response_item","payload":{"type":"function_call_output",
+        let saved = "Generated images are saved to example";
+        for (kind, marker, count) in [
+            ("function_call_output", "screenshot", 0),
+            ("custom_tool_call_output", "screenshot", 0),
+            ("function_call_output", saved, 1),
+            ("custom_tool_call_output", saved, 1),
+        ] {
+            let item = json!({"type":"response_item","payload":{"type":kind,
                 "output":[{"type":"input_image","image_url":"data:image/png;base64,abcd"},
                     {"type":"input_text","text":marker}]}});
             let delta = transcript.feed(format!("{item}\n").as_bytes());
