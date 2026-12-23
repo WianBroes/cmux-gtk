@@ -189,11 +189,11 @@ async fn handle_connection(
                 }
             }
             "mobile.host.update.status" => {
-                let key = crate::updater::pending_host_update();
+                let key = crate::host_update::pending_host_update();
                 let result = json!({
                     "pending": key,
-                    "installed": crate::updater::host_update_key("installed"),
-                    "failed": crate::updater::host_update_key("failed"),
+                    "installed": crate::host_update::host_update_key("installed"),
+                    "failed": crate::host_update::host_update_key("failed"),
                 });
                 if send_json(&writer, &success_response(id, result)).await.is_err() {
                     break;

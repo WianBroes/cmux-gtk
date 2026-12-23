@@ -799,7 +799,7 @@ pub fn register_actions(
         let state = state.clone();
         move |_, _| {
             let Some(win) = window.upgrade() else { return };
-            let key = crate::updater::pending_host_update();
+            let key = crate::host_update::pending_host_update();
             let dialog = gtk4::MessageDialog::builder()
                 .transient_for(&win).modal(true).buttons(gtk4::ButtonsType::Cancel)
                 .text("Update cmux")
@@ -813,7 +813,7 @@ pub fn register_actions(
             let state = state.clone();
             dialog.connect_response(move |dialog, response| {
                 if response == gtk4::ResponseType::Accept {
-                    if let Err(e) = crate::updater::restart_host(&state.borrow(), key.as_deref().unwrap_or_default()) {
+                    if let Err(e) = crate::host_update::restart_host(&state.borrow(), key.as_deref().unwrap_or_default()) {
                         dialog.set_secondary_text(Some(&e.to_string()));
                         return;
                     }

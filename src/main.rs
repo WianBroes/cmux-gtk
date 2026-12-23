@@ -75,6 +75,7 @@ mod tab_actions;
 mod task;
 mod terminal_search;
 #[allow(dead_code)]
+mod host_update;
 mod updater;
 mod window_state;
 mod workspace;
