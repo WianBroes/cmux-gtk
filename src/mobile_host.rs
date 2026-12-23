@@ -188,6 +188,29 @@ async fn handle_connection(
                     break;
                 }
             }
+            "mobile.host.update.status" => {
+                let key = crate::updater::pending_host_update();
+                let result = json!({
+                    "pending": key,
+                    "installed": crate::updater::host_update_key("installed"),
+                    "failed": crate::updater::host_update_key("failed"),
+                });
+                if send_json(&writer, &success_response(id, result)).await.is_err() {
+                    break;
+                }
+            }
+            "mobile.host.update.apply" => {
+                let key = params["key"].as_str().unwrap_or_default().to_owned();
+                let response = match gtk_call(&cmd_tx, |resp_tx| SocketCommand::MobileHostUpdate {
+                    key, resp_tx,
+                }).await {
+                    Ok(value) => success_response(id, value),
+                    Err((code, message)) => error_response(id, &code, &message),
+                };
+                if send_json(&writer, &response).await.is_err() {
+                    break;
+                }
+            }
             "mobile.workspace.list" => {
                 match gtk_call(&cmd_tx, |resp_tx| SocketCommand::MobileWorkspaceList {
                     req_id: Value::Null,

@@ -1108,6 +1108,13 @@ fn handle_socket_command_traced(
             }
             let _ = resp_tx.send(ok(req_id, json!({"terminals": terminals})));
         }
+        SocketCommand::MobileHostUpdate { key, resp_tx } => {
+            let response = match crate::updater::restart_host(&state.borrow(), &key) {
+                Ok(()) => ok(Value::Null, json!({"started": true})),
+                Err(_) => err(Value::Null, "unavailable", "Update unavailable"),
+            };
+            let _ = resp_tx.send(response);
+        }
         SocketCommand::MobileWorkspaceList { req_id, resp_tx } => {
             // SOCK-05: No focus side effects.
             let s = state.borrow();

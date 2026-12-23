@@ -793,6 +793,38 @@ pub fn register_actions(
     });
     window.add_action(&action);
 
+    let update = gio::SimpleAction::new("update-host", None);
+    update.connect_activate({
+        let window = window.downgrade();
+        let state = state.clone();
+        move |_, _| {
+            let Some(win) = window.upgrade() else { return };
+            let key = crate::updater::pending_host_update();
+            let dialog = gtk4::MessageDialog::builder()
+                .transient_for(&win).modal(true).buttons(gtk4::ButtonsType::Cancel)
+                .text("Update cmux")
+                .secondary_text(match &key {
+                    Some(k) => format!("Install build {} and restart? Running commands may stop.", &k[..12]),
+                    None => "No local update is ready.".to_owned(),
+                }).build();
+            if key.is_some() {
+                dialog.add_button("Update and restart", gtk4::ResponseType::Accept);
+            }
+            let state = state.clone();
+            dialog.connect_response(move |dialog, response| {
+                if response == gtk4::ResponseType::Accept {
+                    if let Err(e) = crate::updater::restart_host(&state.borrow(), key.as_deref().unwrap_or_default()) {
+                        dialog.set_secondary_text(Some(&e.to_string()));
+                        return;
+                    }
+                }
+                dialog.close();
+            });
+            dialog.present();
+        }
+    });
+    window.add_action(&update);
+
     // win.about (D-15)
     let action = gio::SimpleAction::new("about", None);
     action.connect_activate({
@@ -928,6 +960,7 @@ pub fn build_menu_bar() -> gio::Menu {
     submenu(&bar, "cmux", &[
         &[("About cmux", "win.about")],
         &[("Settings…", "win.preferences")],
+        &[("Update and Restart…", "win.update-host")],
         &[("Quit cmux", "app.quit")],
     ]);
     submenu(&bar, "File", &[
