@@ -45,6 +45,7 @@ pub struct Change {
 #[derive(Default)]
 pub struct ChatTranscript {
     codex: bool,
+    pub turn_active: Option<bool>,
     messages: Vec<Value>,
     pending: HashMap<String, Vec<usize>>,
     next_seq: i64,
@@ -195,6 +196,19 @@ impl ChatTranscript {
     // Use canonical messages only. Event mirrors duplicate replies, and tool output,
     // instructions and reasoning must never become chat bubbles.
     fn codex_message(&mut self, root: &Value, seq: i64, timestamp: &str) {
+        if root["type"] == "event_msg" {
+            match root["payload"]["type"].as_str() {
+                Some("task_started") => self.turn_active = Some(true),
+                Some("task_complete" | "turn_aborted") => self.turn_active = Some(false),
+                _ => {}
+            }
+            return;
+        }
+        let mut emitted = 0;
+        for (index, _) in generated_images(root).enumerate() {
+            self.push(&format!("line-{seq}"), &mut emitted, seq, "agent", timestamp,
+                json!({"type": "image", "index": index}));
+        }
         let item = &root["payload"];
         if root["type"] != "response_item" || item["type"] != "message" {
             return;
@@ -845,5 +859,80 @@ mod tests {
             wire_timestamp("2026-10-27T17:00:00.5+02:00"),
             "2026-10-27T17:00:00+02:00"
         );
+    }
+}
+
+// Only the PNG returned with Codex's generation receipt. Never interpret paths
+// in chat text or expose other tool images (for example desktop captures).
+fn generated_images(root: &Value) -> impl Iterator<Item = &str> {
+    let item = &root["payload"];
+    let parts = item["output"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let generated = root["type"] == "response_item" && item["type"] == "function_call_output"
+        && parts.iter().any(|part| part["type"] == "input_text"
+            && part["text"].as_str().is_some_and(|s| s.starts_with("Generated images are saved to ")));
+    parts.iter().filter(move |p| generated && p["type"] == "input_image")
+        .filter_map(|p| p["image_url"].as_str()?.strip_prefix("data:image/png;base64,"))
+}
+
+/// Re-read just the requested line from a bound terminal. Keep base64 out of
+/// both the timeline and subscription events, even for long-lived sessions.
+pub fn image_page(path: &Path, seq: u64, index: usize, preview: bool, offset: usize) -> Option<Value> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::{BufRead, BufReader, Cursor};
+    let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+    for _ in 0..seq {
+        if file.skip_until(b'\n').ok()? == 0 { return None; }
+    }
+    let mut line = Vec::new();
+    file.take(MAX_LINE_BYTES as u64 + 1).read_until(b'\n', &mut line).ok()?;
+    if line.last() != Some(&b'\n') { return None; }
+    let root: Value = serde_json::from_slice(&line).ok()?;
+    let encoded = generated_images(&root).nth(index)?;
+    if preview {
+        let bytes = STANDARD.decode(encoded).ok()?;
+        let reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+        let (w,h) = reader.into_dimensions().ok()?;
+        if u64::from(w) * u64::from(h) > 16_000_000 { return None; }
+        let bitmap = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let small = bitmap.thumbnail(640, 640).to_rgb8();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 86).encode_image(&small).ok()?;
+        return Some(json!({"data": STANDARD.encode(jpeg), "more": false}));
+    }
+    const PAGE: usize = 1024 * 1024;
+    let end = offset.saturating_add(PAGE).min(encoded.len());
+    let data = encoded.get(offset..end).filter(|s| !s.is_empty())?;
+    Some(json!({"data": data, "more": end < encoded.len()}))
+}
+
+#[cfg(test)]
+mod codex_mobile_tests {
+    use super::*;
+
+    #[test]
+    fn only_generated_pngs_have_a_card() {
+        let mut transcript = ChatTranscript::for_agent("codex");
+        for (marker, count) in [("screenshot", 0), ("Generated images are saved to example", 1)] {
+            let item = json!({"type":"response_item","payload":{"type":"function_call_output",
+                "output":[{"type":"input_image","image_url":"data:image/png;base64,abcd"},
+                    {"type":"input_text","text":marker}]}});
+            let delta = transcript.feed(format!("{item}\n").as_bytes());
+            assert_eq!(delta.appended.len(), count);
+            if count == 1 {
+                assert_eq!(delta.appended[0]["kind"], json!({"type":"image","index":0}));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_turns_are_visible_even_without_hooks() {
+        let mut transcript = ChatTranscript::for_agent("codex");
+        for (event, active) in [("task_started", true), ("turn_aborted", false),
+            ("task_started", true), ("task_complete", false)] {
+            let line = json!({"type":"event_msg","payload":{"type":event}});
+            let delta = transcript.feed(format!("{line}\n").as_bytes());
+            assert!(delta.appended.is_empty());
+            assert_eq!(transcript.turn_active, Some(active));
+        }
     }
 }

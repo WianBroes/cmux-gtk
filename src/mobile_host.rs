@@ -837,6 +837,7 @@ async fn handle_connection(
             | "mobile.chat.session"
             | "mobile.chat.history"
             | "mobile.chat.send"
+            | "mobile.chat.image"
             | "mobile.chat.interrupt" => {
                 let response = match chat_call(method, &params, &cmd_tx).await {
                     Ok(result) => success_response(id, result),
@@ -1099,6 +1100,16 @@ async fn chat_call(
     };
     match method {
         "mobile.chat.session" => Ok(json!({"session": chat_descriptor(&terminal)})),
+        "mobile.chat.image" if terminal.agent == "codex" => {
+            let path = terminal.transcript().ok_or_else(|| failure("not_found", "Transcript not found"))?;
+            let seq = params["seq"].as_u64().ok_or_else(|| failure("invalid_params", "Missing seq"))?;
+            let index = params["index"].as_u64().unwrap_or_default() as usize;
+            let preview = params["preview"].as_bool().unwrap_or(false);
+            let offset = params["offset"].as_u64().unwrap_or_default() as usize;
+            tokio::task::spawn_blocking(move || mobile_chat::image_page(&path, seq, index, preview, offset))
+                .await.map_err(|_| failure("internal_error", "Image processing failed"))?
+                .ok_or_else(|| failure("not_found", "Image unavailable"))
+        }
         "mobile.chat.history" => {
             let path = terminal
                 .transcript()
@@ -1109,7 +1120,13 @@ async fn chat_call(
                 let mut transcript = mobile_chat::ChatTranscript::for_agent(&terminal.agent);
                 transcript
                     .read_from(&path)
-                    .map(|_| transcript.page(before, limit))
+                    .map(|_| {
+                        let mut page = transcript.page(before, limit);
+                        if let Some(active) = transcript.turn_active {
+                            page["state"] = json!(chat_state(terminal.state, active));
+                        }
+                        page
+                    })
             })
             .await
             .map_err(|error| failure("internal_error", &error.to_string()))?
@@ -1140,6 +1157,12 @@ async fn chat_call(
         }
         _ => Err(failure("method_not_found", "Unknown chat method")),
     }
+}
+
+// A restored Codex terminal may have no live hook state. Its own turn events
+// cover that gap, while a pending approval always takes precedence.
+fn chat_state(state: &'static str, active: bool) -> &'static str {
+    if state == "needs_input" { state } else if active { "working" } else { "idle" }
 }
 
 /// One session followed by a `chat.message` subscription.
@@ -1184,33 +1207,15 @@ async fn stream_chat_events(
         });
         for terminal in terminals {
             let session = terminal.session_id.clone();
+            let previous = followed.get(&session).map(|chat| chat.terminal.state);
+            let mut descriptor_changed = armed && previous.is_none();
             let mut chat = match followed.remove(&session) {
                 Some(chat) => {
-                    if chat.terminal.state != terminal.state {
-                        let state = chat_descriptor(&terminal)["state"].clone();
-                        events.push((
-                            session.clone(),
-                            json!({"event": "state_changed", "state": state}),
-                        ));
-                    }
-                    if (&chat.terminal.title, &chat.terminal.cwd) != (&terminal.title, &terminal.cwd)
-                    {
-                        events.push((
-                            session.clone(),
-                            json!({"event": "descriptor_changed",
-                                "descriptor": chat_descriptor(&terminal)}),
-                        ));
-                    }
+                    descriptor_changed = (&chat.terminal.title, &chat.terminal.cwd)
+                        != (&terminal.title, &terminal.cwd);
                     FollowedChat { terminal, ..chat }
                 }
                 None => {
-                    if armed {
-                        events.push((
-                            session.clone(),
-                            json!({"event": "descriptor_changed",
-                                "descriptor": chat_descriptor(&terminal)}),
-                        ));
-                    }
                     FollowedChat {
                         transcript: mobile_chat::ChatTranscript::for_agent(&terminal.agent),
                         terminal,
@@ -1248,6 +1253,16 @@ async fn stream_chat_events(
                         chat.caught_up = true;
                     }
                 }
+            }
+            if let Some(active) = chat.transcript.turn_active {
+                chat.terminal.state = chat_state(chat.terminal.state, active);
+            }
+            if descriptor_changed {
+                events.push((session.clone(), json!({"event": "descriptor_changed",
+                    "descriptor": chat_descriptor(&chat.terminal)})));
+            } else if previous.is_some_and(|state| state != chat.terminal.state) {
+                events.push((session.clone(), json!({"event": "state_changed",
+                    "state": chat_descriptor(&chat.terminal)["state"]})));
             }
             followed.insert(session, chat);
         }
