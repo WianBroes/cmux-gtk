@@ -16,6 +16,7 @@ home = Path.home()
 root = home / ".local/share/cmux/updates"
 session = root.parent / "session.json"
 app = home / ".local/bin/cmux-app"
+command = home / ".local/bin/cmux"
 pending = root / "pending"
 
 
@@ -40,11 +41,25 @@ def replace(source, target):
     tmp.replace(target)
 
 
+def cli(key):
+    """The command line built with an app: agent hooks run it, so both change together."""
+    return root / (key + ".cli")
+
+
+def install(key, target, cli_target):
+    replace(root / key, target)
+    replace(cli(key), cli_target)
+
+
 def stage(binary):
-    require(os.access(binary, os.X_OK), "Build not executable")
+    sibling = binary.with_name("cmux")
+    for built in (binary, sibling):
+        require(os.access(built, os.X_OK), f"Build not executable: {built}")
     key = digest(binary)
     replace(binary, root / key)
-    require(digest(root / key) == key, "Build changed during staging")
+    replace(sibling, cli(key))
+    require(digest(root / key) == key and digest(cli(key)) == digest(sibling),
+            "Build changed during staging")
     tmp = root / "pending.tmp"
     tmp.write_text(key)
     tmp.replace(pending)
@@ -94,12 +109,12 @@ def start(unit, address, key):
     return False
 
 
-def deploy(old, target, address, before, key, backup):
+def deploy(old, target, cli_target, address, before, key, backup):
     new = "cmux-managed-" + key[:12] + ".service"
     require(system("is-active", new).returncode != 0, "Candidate already running")
     require(system("stop", old).returncode == 0, "Stop failed")
     try:
-        replace(root / key, target)
+        install(key, target, cli_target)
         if start(new, address, key):
             return True
     except Exception as error:
@@ -107,7 +122,7 @@ def deploy(old, target, address, before, key, backup):
     system("stop", new)
     require(main_pid(new) in ("", "0") and system("is-active", new).returncode != 0,
             "Candidate still running")
-    replace(root / before, target)
+    install(before, target, cli_target)
     replace(backup, session)
     require(start("cmux-managed-" + before[:12] + ".service", address, before), "Recovery failed")
     return False
@@ -121,10 +136,12 @@ def apply(pid, key, inode, check):
             "Expected a managed cmux service")
     target = app.resolve(strict=True)
     require((proc / "exe").samefile(target), "Installed executable changed")
+    cli_target = command.resolve(strict=True)
     before = digest(target)
     require(len(key) == 64 and all(c in "0123456789abcdef" for c in key)
             and key == pending.read_text() and key != before and digest(root / key) == key,
             "No matching update")
+    require(os.access(cli(key), os.X_OK), "Update has no cmux command")
     require(system("is-active", "graphical-session.target").returncode == 0, "No desktop")
     address = subprocess.check_output(["tailscale", "ip", "-4"], text=True, timeout=5).strip()
     require(status(address), "Mobile host unavailable")
@@ -135,16 +152,17 @@ def apply(pid, key, inode, check):
     require(session.stat().st_ino != int(inode), "Session save timed out")
     data = session.read_bytes()
     require(json.loads(data)["workspaces"], "Empty session")
-    require(shutil.disk_usage(target.parent).free > 3 * target.stat().st_size + len(data),
+    require(shutil.disk_usage(target.parent).free > 3 * (target.stat().st_size + cli_target.stat().st_size) + len(data),
             "Insufficient disk space")
     print("Preflight passed", flush=True)
     if check:
         return
     replace(target, root / before)
+    replace(cli_target, cli(before))
     require(digest(root / before) == before and main_pid(old) == pid, "Host changed")
     backup = root / ("session-" + str(time.time_ns()) + ".json")
     backup.write_bytes(data)
-    success = deploy(old, target, address, before, key, backup)
+    success = deploy(old, target, cli_target, address, before, key, backup)
     previous = root / ("failed" if success else "installed")
     if previous.exists() and previous.read_text() == key:
         previous.replace(root / ("prior-" + str(time.time_ns())))

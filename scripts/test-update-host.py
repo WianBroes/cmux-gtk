@@ -20,18 +20,30 @@ for outcome in (True, False, OSError("start failed")):
         target.chmod(0o700)
         before = u.digest(target)
         u.replace(target, root / before)
+        command = root / "command"
+        command.write_text("cli before")
+        u.replace(command, u.cli(before))
         build = root / "build"
         build.write_text("after")
         build.chmod(0o700)
+        try:
+            u.stage(build)
+            raise AssertionError("staged without its command line")
+        except RuntimeError:
+            assert not u.pending.exists()
+        sibling = root / "cmux"
+        sibling.write_text("cli after")
+        sibling.chmod(0o700)
         u.stage(build)
         key = u.pending.read_text()
         assert key == u.digest(build)
         u.system = Mock(side_effect=lambda cmd, unit: Mock(returncode=int(cmd == "is-active")))
         u.main_pid = Mock(return_value="0")
         u.start = Mock(side_effect=[outcome, True])
-        ok = u.deploy("old.service", target, "localhost", before, key, backup)
+        ok = u.deploy("old.service", target, command, "localhost", before, key, backup)
         assert ok == (outcome is True)
         assert u.digest(target) == (key if ok else before)
+        assert command.read_text() == ("cli after" if ok else "cli before")
         assert u.start.call_count == (1 if ok else 2)
         assert ok or u.session.read_text() == "saved"
 print("PASS activation, failed health check, failed start")
