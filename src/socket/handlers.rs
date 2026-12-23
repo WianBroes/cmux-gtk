@@ -185,6 +185,7 @@ fn mobile_workspace_record(
     state: &crate::app_state::AppState,
     index: usize,
     host_status: &Value,
+    foreground: &crate::foreground_agent::ForegroundAgents,
 ) -> Option<Value> {
     use super::handles::MAIN_WINDOW_ID;
     let workspace = state.workspaces.get(index)?;
@@ -219,13 +220,19 @@ fn mobile_workspace_record(
                     {
                         active_surface = Some(surface.to_string());
                     }
-                    // The agent whose icon the terminal's tab shows; other bindings are not agents.
+                    // The agent whose icon the terminal's tab shows (other bindings are not agents),
+                    // else the one running in its foreground.
                     let agent = engine
                         .resume_action(&surface.to_string(), &crate::resume::ResumeAction::Show)
                         .ok()
                         .flatten()
                         .and_then(|binding| binding.kind)
-                        .filter(|kind| crate::agent_resume::AGENTS.iter().any(|agent| agent.kind == kind));
+                        .filter(|kind| crate::agent_resume::AGENTS.iter().any(|agent| agent.kind == kind))
+                        .or_else(|| {
+                            let surface = engine.find_surface_by_uuid(&surface.to_string())?;
+                            // SAFETY: GTK owns the engine and surface for this synchronous getter.
+                            unsafe { foreground.in_surface(surface) }.map(str::to_owned)
+                        });
                     let agent_state = agent
                         .as_ref()
                         .and_then(|kind| workspace.agents.get(&(surface.to_string(), kind.clone())))
@@ -1130,8 +1137,9 @@ fn handle_socket_command_traced(
             // SOCK-05: No focus side effects.
             let s = state.borrow();
             let host_status = crate::mobile::host_status(s.workspaces.len());
+            let foreground = crate::foreground_agent::ForegroundAgents::read();
             let list: Vec<Value> = (0..s.workspaces.len())
-                .filter_map(|index| mobile_workspace_record(&s, index, &host_status))
+                .filter_map(|index| mobile_workspace_record(&s, index, &host_status, &foreground))
                 .collect();
             let _ = resp_tx.send(ok(
                 req_id,

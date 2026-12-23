@@ -2,9 +2,12 @@
 
 import json
 import os
+import shlex
+import shutil
 import socket
 import struct
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from linux_app import running_app
@@ -63,6 +66,36 @@ def main():
             hook("pi", "agent_start")
             app.wait_for(lambda: agent() == ("pi", "Running"), "pi running")
             print("PASS pi")
+
+            # Codex reports itself only on the first prompt: until then its process tells.
+            raw("surface.resume.clear", surface_id=surface, checkpoint_id=session)
+            assert agent() == (None, None), agent()
+            shutil.copy(shutil.which("sleep"), root / "codex")
+            (root / "hermes").write_text("import time\ntime.sleep(2)\n")
+            (root / "opencode").touch()
+
+            def run(command):
+                body = dict(id=1, method="mobile.terminal.input", auth=dict(attach_token=token),
+                            params=dict(surface_id=surface, text=command + "\r"))
+                data = json.dumps(body).encode()
+                with socket.create_connection(("127.0.0.1", 7443), 4) as s:
+                    s.sendall(struct.pack(">I", len(data)) + data)
+                    f = s.makefile("rb")
+                    assert json.loads(f.read(int.from_bytes(f.read(4), "big"))).get("ok"), command
+
+            at = shlex.quote(tmp)
+            run(f"{at}/codex 2")
+            app.wait_for(lambda: agent() == ("codex", None), "codex process")
+            app.wait_for(lambda: agent() == (None, None), "codex exited")
+            run(f"python3 {at}/hermes x")
+            app.wait_for(lambda: agent() == ("hermes-agent", None), "script agent")
+            app.wait_for(lambda: agent() == (None, None), "script exited")
+            run(f"{at}/codex 3 & touch {at}/started; tail -f {at}/opencode")
+            app.wait_for(lambda: (root / "started").exists(), "background agent")
+            for _ in range(5):
+                assert agent() == (None, None), agent()
+                time.sleep(0.1)
+            print("PASS foreground agent without hooks; background job and file argument are not agents")
 
 
 if __name__ == "__main__":

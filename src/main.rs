@@ -19,6 +19,7 @@ mod feed_permission;
 mod file_explorer;
 mod focus_history;
 mod font_zoom;
+mod foreground_agent;
 mod ghostty;
 mod git_metadata;
 mod header_bar;

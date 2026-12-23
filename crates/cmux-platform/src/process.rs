@@ -124,6 +124,12 @@ pub struct ProcessStat {
     pub command: String,
     /// Parent process id.
     pub parent: u32,
+    /// Process group.
+    pub group: i32,
+    /// Group in the foreground of the controlling terminal, -1 without one.
+    pub foreground_group: i32,
+    /// Device number of the controlling terminal, 0 without one.
+    pub tty: i32,
     /// Start time in clock ticks since boot; orders processes started on this machine.
     pub start_ticks: u64,
 }
@@ -135,7 +141,8 @@ pub fn stat(pid: &str) -> Option<ProcessStat> {
 }
 
 /// The command name sits in parentheses and may itself contain ")" or spaces, so fields
-/// are counted after the last ")": state is field 3, parent 4, start time 22.
+/// are counted after the last ")": state is field 3, parent 4, group 5,
+/// terminal 7, foreground group 8, start time 22.
 fn parse_stat(stat: &str) -> Option<ProcessStat> {
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
@@ -144,6 +151,9 @@ fn parse_stat(stat: &str) -> Option<ProcessStat> {
     Some(ProcessStat {
         command,
         parent: fields.get(1)?.parse().ok()?,
+        group: fields.get(2)?.parse().ok()?,
+        tty: fields.get(4)?.parse().ok()?,
+        foreground_group: fields.get(5)?.parse().ok()?,
         start_ticks: fields.get(19)?.parse().ok()?,
     })
 }
@@ -155,12 +165,15 @@ mod tests {
     /// A command name with ")" and spaces does not shift the counted fields; short records are rejected.
     #[test]
     fn stat_fields_follow_the_last_parenthesis() {
-        let tail = "S 41 41 41 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+        let tail = "S 41 42 43 34816 44 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
         assert_eq!(
             parse_stat(&format!("123 (a) b (c) {tail}")),
             Some(ProcessStat {
                 command: "a) b (c".into(),
                 parent: 41,
+                group: 42,
+                tty: 34816,
+                foreground_group: 44,
                 start_ticks: 987654
             })
         );
