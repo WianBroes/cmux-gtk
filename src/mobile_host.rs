@@ -1088,6 +1088,11 @@ fn chat_descriptor(terminal: &mobile_chat::ChatTerminal) -> Value {
 
 /// `mobile.chat.*` requests: sessions from the terminals' hook bindings, history from the
 /// transcript, and input typed into the session's terminal (Enter to send, Escape to interrupt).
+/// Claude loads a pasted image path before it accepts Enter; an earlier Enter is lost and the
+/// message stays in its prompt. Measured with 2.1.357: 70 ms for photos, 1.5 s for a 60 MB PNG
+/// (uploads stop at 32 MB).
+const ATTACHMENT_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn chat_call(
     method: &str,
     params: &Value,
@@ -1164,6 +1169,7 @@ async fn chat_call(
                 .to_owned();
             // Pasted, so newlines stay in the prompt; Enter then submits it.
             let id = terminal.terminal_id.clone();
+            let attached = crate::mobile_attachments::mentioned_in(&text);
             gtk_call(cmd_tx, move |resp_tx| SocketCommand::SurfaceSendText {
                 req_id: Value::Null,
                 id: Some(id),
@@ -1172,6 +1178,9 @@ async fn chat_call(
                 resp_tx,
             })
             .await?;
+            if attached {
+                tokio::time::sleep(ATTACHMENT_SETTLE).await;
+            }
             send_key("enter").await?;
             Ok(json!({"session_id": session, "sent": true}))
         }

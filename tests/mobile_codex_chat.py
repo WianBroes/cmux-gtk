@@ -138,6 +138,47 @@ def main():
             assert "suite" in str(event), event
             print("PASS sessions, history, send + Enter, live update")
 
+            # Claude drops an Enter that arrives while it loads a pasted image path.
+            data = png(4, 4)
+            uploaded = call(
+                "task.attachment.upload",
+                operation_id=str(uuid.uuid4()),
+                upload_id=str(uuid.uuid4()),
+                file_name="photo.png",
+                total_bytes=len(data),
+                offset=0,
+                last=True,
+                data_b64=base64.b64encode(data).decode(),
+            )["path"]
+            (root / "reader.py").write_text(
+                "import os, time, tty\n"
+                "tty.setraw(0)\n"
+                "open('ready', 'w').close()\n"
+                "text, pasted = b'', None\n"
+                "while not text.endswith(b'\\r'):\n"
+                "    text += os.read(0, 4096)\n"
+                "    if pasted is None: pasted = time.monotonic()\n"
+                "open('delay.tmp', 'w').write(str(time.monotonic() - pasted))\n"
+                "os.rename('delay.tmp', 'delay')\n"
+            )
+
+            def enter_delay(text):
+                for name in ("ready", "delay"):
+                    (root / name).unlink(missing_ok=True)
+                call(
+                    "chat.send",
+                    session_id=sid,
+                    text=f"cd {shlex.quote(tmp)} && python3 reader.py; stty sane",
+                )
+                app.wait_for(lambda: (root / "ready").exists(), "raw reader")
+                call("chat.send", session_id=sid, text=text)
+                app.wait_for(lambda: (root / "delay").exists(), "Enter after paste")
+                return float((root / "delay").read_text())
+
+            assert enter_delay("bonjour") < 0.5
+            assert enter_delay(shlex.quote(uploaded) + " ") > 0.8
+            print("PASS Enter waits for an attached image, not for plain text")
+
             # Claude creates its transcript on the first prompt, not at launch.
             claude = str(uuid.uuid4())
             app.cli(

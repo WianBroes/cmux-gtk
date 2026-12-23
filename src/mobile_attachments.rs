@@ -33,6 +33,11 @@ pub fn default_root() -> PathBuf {
     cache.join("cmux").join("task-attachments")
 }
 
+/// Whether a message carries the path of an uploaded file.
+pub fn mentioned_in(text: &str) -> bool {
+    default_root().to_str().is_some_and(|root| text.contains(root))
+}
+
 /// Upstream `sanitizedFileName`: separators and control characters become one `_`,
 /// leading dots go (no hidden files), empty → `attachment`, at most 180 characters.
 pub fn sanitized_file_name(raw: &str) -> String {
