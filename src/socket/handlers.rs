@@ -219,14 +219,25 @@ fn mobile_workspace_record(
                     {
                         active_surface = Some(surface.to_string());
                     }
+                    // The agent whose icon the terminal's tab shows; other bindings are not agents.
+                    let agent = engine
+                        .resume_action(&surface.to_string(), &crate::resume::ResumeAction::Show)
+                        .ok()
+                        .flatten()
+                        .and_then(|binding| binding.kind)
+                        .filter(|kind| crate::agent_resume::AGENTS.iter().any(|agent| agent.kind == kind));
+                    let agent_state = agent
+                        .as_ref()
+                        .and_then(|kind| workspace.agents.get(&(surface.to_string(), kind.clone())))
+                        .map(|state| state.label());
                     terminals.push(json!({
                         "id": surface,
                         "title": title.clone(),
                         "current_directory": current_directory.clone(),
                         "is_ready": true,
                         "is_focused": focused,
-                        "agent_source": null,
-                        "agent_state": null,
+                        "agent_source": agent.as_deref().map(crate::agent_activity::status_key),
+                        "agent_state": agent_state,
                     }));
                 }
                 surfaces.push(json!({

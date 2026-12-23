@@ -21,6 +21,17 @@ pub enum AgentState {
     NeedsInput,
 }
 
+impl AgentState {
+    /// Upstream's status text, shown in the sidebar and sent to the phone as `agent_state`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::NeedsInput => "Needs input",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
 /// The state a native hook event moves its agent to; `Some(None)` ends the agent's session.
 /// Event sets from upstream's `AgentSemanticEventMapper` and `AgentLifecycleReducer`.
 pub fn state(event: &str) -> Option<Option<AgentState>> {
@@ -84,7 +95,7 @@ pub fn state(event: &str) -> Option<Option<AgentState>> {
 }
 
 /// Upstream status key per agent (`claude_code` for Claude); other sources keep their own name.
-fn status_key(source: &str) -> String {
+pub fn status_key(source: &str) -> String {
     match source {
         "claude" => "claude_code".into(),
         other => other.into(),
@@ -104,17 +115,13 @@ pub fn status_entries<'a>(
     urgent
         .into_iter()
         .map(|(key, state)| {
-            let (value, icon, color) = match state {
-                AgentState::Running => ("Running", "thunderbolt-symbolic", "#4C8DFF"),
-                AgentState::NeedsInput => (
-                    "Needs input",
-                    "preferences-system-notifications-symbolic",
-                    "#4C8DFF",
-                ),
-                AgentState::Idle => ("Idle", "media-playback-pause-symbolic", "#8E8E93"),
+            let (icon, color) = match state {
+                AgentState::Running => ("thunderbolt-symbolic", "#4C8DFF"),
+                AgentState::NeedsInput => ("preferences-system-notifications-symbolic", "#4C8DFF"),
+                AgentState::Idle => ("media-playback-pause-symbolic", "#8E8E93"),
             };
             let status = crate::workspace_metadata::Status {
-                value: value.into(),
+                value: state.label().into(),
                 icon: Some(icon.into()),
                 color: Some(color.into()),
                 priority: 0,
