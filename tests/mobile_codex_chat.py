@@ -5,6 +5,7 @@ import os
 import json
 import socket
 import struct
+import subprocess
 import time
 import tempfile
 import uuid
@@ -138,6 +139,21 @@ def main():
             assert "suite" in str(event), event
             print("PASS sessions, history, send + Enter, live update")
 
+            later = int(time.time()) + 3600
+            limits = dict(primary=dict(used_percent=82.0, window_minutes=300, resets_at=later))
+            info = dict(last_token_usage=dict(total_tokens=45), model_context_window=100)
+            with path.open("a") as f:
+                payload = dict(type="token_count", info=info, rate_limits=limits)
+                print(json.dumps(dict(type="event_msg", payload=payload)), file=f)
+            usage = dict(
+                context_percent=45.0,
+                limits=[dict(minutes=300, percent=82.0, resets_at=later)],
+            )
+            event = read()["payload"]["event"]
+            assert event == dict(event="usage_changed", usage=usage), event
+            assert call("chat.history", session_id=sid)["usage"] == usage
+            print("PASS Codex context and plan usage")
+
             # Claude drops an Enter that arrives while it loads a pasted image path.
             data = png(4, 4)
             uploaded = call(
@@ -224,6 +240,27 @@ def main():
                 event = read()
             assert "premier message" in str(event), event
             print("PASS first prompt reaches an open chat")
+
+            status = dict(
+                session_id=claude,
+                context_window=dict(used_percentage=45),
+                rate_limits=dict(five_hour=dict(used_percentage=82, resets_at=later)),
+            )
+            shown = subprocess.run(
+                [os.path.join(os.environ["CMUX_BIN_DIR"], "cmux"), "hooks", "status-line", "--then", "wc -c; exit 3"],
+                input=json.dumps(status),
+                env=dict(app.environment, CMUX_SURFACE_ID=surface),
+                capture_output=True,
+                text=True,
+            )
+            assert shown.stdout.strip() == str(len(json.dumps(status))), shown
+            assert shown.returncode == 3, shown
+            event = read()
+            while event["payload"]["event"]["event"] != "usage_changed":
+                event = read()
+            assert event["payload"]["event"]["usage"] == usage, event
+            assert call("chat.history", session_id=claude)["usage"] == usage
+            print("PASS Claude usage, and the user's own status line still runs")
 
             def block(media, data):
                 return dict(

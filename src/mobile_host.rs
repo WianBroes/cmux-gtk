@@ -1151,6 +1151,7 @@ async fn chat_call(
                     .read_from(&path)
                     .map(|_| {
                         let mut page = transcript.page(before, limit);
+                        page["usage"] = terminal.usage(&transcript, unix_now());
                         if let Some(active) = transcript.turn_active {
                             page["state"] = json!(chat_state(terminal.state, active));
                         }
@@ -1198,8 +1199,16 @@ fn chat_state(state: &'static str, active: bool) -> &'static str {
     if state == "needs_input" { state } else if active { "working" } else { "idle" }
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
 /// One session followed by a `chat.message` subscription.
 struct FollowedChat {
+    /// Last usage sent to the phone.
+    usage: Value,
     terminal: mobile_chat::ChatTerminal,
     path: Option<std::path::PathBuf>,
     transcript: mobile_chat::ChatTranscript,
@@ -1253,6 +1262,7 @@ async fn stream_chat_events(
                         transcript: mobile_chat::ChatTranscript::for_agent(&terminal.agent),
                         terminal,
                         path: None,
+                        usage: Value::Null,
                         caught_up: false,
                     }
                 }
@@ -1298,6 +1308,11 @@ async fn stream_chat_events(
             } else if previous.is_some_and(|state| state != chat.terminal.state) {
                 events.push((session.clone(), json!({"event": "state_changed",
                     "state": chat_descriptor(&chat.terminal)["state"]})));
+            }
+            let usage = chat.terminal.usage(&chat.transcript, unix_now());
+            if usage != chat.usage {
+                events.push((session.clone(), json!({"event": "usage_changed", "usage": usage})));
+                chat.usage = usage;
             }
             followed.insert(session, chat);
         }

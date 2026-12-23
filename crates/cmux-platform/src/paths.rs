@@ -32,6 +32,13 @@ pub fn state_dir() -> PathBuf {
     application_directory("XDG_STATE_HOME", ".local/state")
 }
 
+/// Return where the CLI leaves one agent session's context and plan usage for the desktop app.
+pub fn agent_usage_file(session: &str) -> Option<PathBuf> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (!session.is_empty() && session.len() <= 128 && session.chars().all(plain))
+        .then(|| state_dir().join("agent-usage").join(format!("{session}.json")))
+}
+
 /// Return the cmux cache directory without creating it.
 pub fn cache_dir() -> PathBuf {
     application_directory("XDG_CACHE_HOME", ".cache")

@@ -218,6 +218,12 @@ pub fn run(mut cli: Cli) -> Result<(), CliError> {
     {
         return hooks::setup(agent.as_deref().or(agent_flag.as_deref()));
     }
+    if let Commands::Hooks {
+        command: args::HookCommands::StatusLine { then },
+    } = &cli.command
+    {
+        return hooks::status_line(then.as_deref());
+    }
     let agent_hook = matches!(
         &cli.command,
         Commands::Hooks {

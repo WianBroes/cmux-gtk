@@ -359,7 +359,91 @@ fn merge_claude_hooks(settings: &mut Value, binary: &Path) -> Result<(), CliErro
         });
         entries.push(json!({"hooks": [{"type": "command", "command": format!("{} hooks claude {} {}", shell_argument(&binary.to_string_lossy()), command, MARKER), "timeout": timeout}]}));
     }
+    merge_status_line(object, binary);
     Ok(())
+}
+
+const STATUS_LINE: &str = " hooks status-line";
+
+/// Claude Code reports plan limits only to its status line: ours keeps them for the phone, then
+/// runs the one the user had, so what the terminal shows does not change.
+fn merge_status_line(settings: &mut serde_json::Map<String, Value>, binary: &Path) {
+    let line = settings
+        .entry("statusLine")
+        .or_insert_with(|| json!({"type": "command", "command": ""}));
+    let Some(command) = line["command"].as_str() else {
+        return;
+    };
+    let arguments = match command.split_once(STATUS_LINE) {
+        Some((_, arguments)) if command.ends_with(MARKER) => arguments.to_owned(),
+        _ if command.is_empty() => format!(" {MARKER}"),
+        _ => format!(" --then {} {MARKER}", shell_argument(command)),
+    };
+    line["command"] = json!(format!(
+        "{}{STATUS_LINE}{arguments}",
+        shell_argument(&binary.to_string_lossy())
+    ));
+}
+
+/// Usage in the shape the phone reads; what Claude did not report is left out, never zero.
+fn claude_usage(payload: &Value) -> Value {
+    let mut usage = json!({});
+    if let Some(percent) = payload["context_window"]["used_percentage"].as_f64() {
+        usage["context_percent"] = json!(percent);
+    }
+    let limits: Vec<Value> = [("five_hour", 300), ("seven_day", 10_080)]
+        .into_iter()
+        .filter_map(|(name, minutes)| {
+            let window = &payload["rate_limits"][name];
+            let percent = window["used_percentage"].as_f64()?;
+            Some(json!({"minutes": minutes, "percent": percent, "resets_at": window["resets_at"]}))
+        })
+        .collect();
+    if !limits.is_empty() {
+        usage["limits"] = json!(limits);
+    }
+    usage
+}
+
+/// Save this session's usage, then hand the same input to the user's own status line.
+pub fn status_line(then: Option<&str>) -> Result<(), CliError> {
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(1024 * 1024)
+        .read_to_end(&mut input)
+        .map_err(|error| CliError::Command(format!("read status line input: {error}")))?;
+    // Never in the way of the user's status line: a failure here only leaves the phone without it.
+    if std::env::var_os("CMUX_SURFACE_ID").is_some() {
+        if let Ok(payload) = serde_json::from_slice::<Value>(&input) {
+            let file = payload["session_id"]
+                .as_str()
+                .and_then(cmux_platform::paths::agent_usage_file);
+            if let Some(file) = file {
+                let text = claude_usage(&payload).to_string();
+                if std::fs::read_to_string(&file).ok().as_ref() != Some(&text) {
+                    let _ = file
+                        .parent()
+                        .map_or(Ok(()), cmux_platform::filesystem::create_private_directory)
+                        .and_then(|_| cmux_platform::filesystem::atomic_write(&file, text.as_bytes()));
+                }
+            }
+        }
+    }
+    let Some(command) = then else {
+        return Ok(());
+    };
+    let failure = |error: std::io::Error| CliError::Command(format!("run status line: {error}"));
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", command])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(failure)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A status line may ignore its input and exit first.
+        let _ = std::io::Write::write_all(&mut stdin, &input);
+    }
+    let status = child.wait().map_err(failure)?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 /// Install one provider or every detected provider without contacting GTK.
@@ -1745,7 +1829,12 @@ pub fn claude_event(client: &mut SocketClient, event: ClaudeHookEvent) -> Result
             let _ = set_agent_resume(client, &payload, &surface, &id, CLAUDE_RESUME);
             record_turn_baseline(&payload, &surface, &id)
         }
-        ClaudeHookEvent::SessionEnd => clear_agent_resume(client, &surface, &id)?,
+        ClaudeHookEvent::SessionEnd => {
+            if let Some(file) = cmux_platform::paths::agent_usage_file(&id) {
+                let _ = std::fs::remove_file(file);
+            }
+            clear_agent_resume(client, &surface, &id)?
+        }
         ClaudeHookEvent::PermissionRequest => {}
         ClaudeHookEvent::Stop | ClaudeHookEvent::Notification => {
             let (title_key, title_default, body_key, body_default) =
@@ -2576,6 +2665,30 @@ mod tests {
         assert!(handler["command"].as_str().unwrap().contains("hooks claude permission-request"));
         assert_eq!(handler["timeout"], PERMISSION_HOOK_TIMEOUT_SECS);
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10);
+    }
+
+    /// The user's status line survives installation, and installing twice does not nest it.
+    #[test]
+    fn merge_wraps_the_status_line_once() {
+        let mut settings = json!({"statusLine": {"type": "command", "command": "bash 'my line.sh'", "padding": 0}});
+        merge_claude_hooks(&mut settings, Path::new("/old/cmux")).unwrap();
+        merge_claude_hooks(&mut settings, Path::new("/bin/cmux")).unwrap();
+        assert_eq!(settings["statusLine"]["padding"], 0);
+        assert_eq!(
+            settings["statusLine"]["command"],
+            format!("'/bin/cmux' hooks status-line --then 'bash '\\''my line.sh'\\''' {MARKER}")
+        );
+        let mut settings = json!({});
+        merge_claude_hooks(&mut settings, Path::new("/bin/cmux")).unwrap();
+        assert_eq!(settings["statusLine"]["command"], format!("'/bin/cmux' hooks status-line {MARKER}"));
+    }
+
+    #[test]
+    fn claude_usage_leaves_out_what_is_missing() {
+        assert_eq!(claude_usage(&json!({"context_window": {"used_percentage": null}})), json!({}));
+        let payload = json!({"context_window": {"used_percentage": 45}, "rate_limits": {"five_hour": {"used_percentage": 82.5, "resets_at": 9}}});
+        assert_eq!(claude_usage(&payload), json!({"context_percent": 45.0,
+            "limits": [{"minutes": 300, "percent": 82.5, "resets_at": 9}]}));
     }
 
     /// Feed decisions become Claude's PermissionRequest output, as macOS renders them.

@@ -48,6 +48,8 @@ pub struct Change {
 pub struct ChatTranscript {
     codex: bool,
     pub turn_active: Option<bool>,
+    /// Codex's last context and plan usage, see [`ChatTerminal::usage`].
+    usage: Value,
     messages: Vec<Value>,
     pending: HashMap<String, Vec<usize>>,
     next_seq: i64,
@@ -202,6 +204,31 @@ impl ChatTranscript {
         }
     }
 
+    /// `info` and `rate_limits` are each absent from some reports: keep what was known.
+    fn codex_usage(&mut self, payload: &Value) {
+        if !self.usage.is_object() {
+            self.usage = json!({});
+        }
+        let info = &payload["info"];
+        if let (Some(used), Some(window)) = (
+            info["last_token_usage"]["total_tokens"].as_f64(),
+            info["model_context_window"].as_f64().filter(|window| *window > 0.0),
+        ) {
+            self.usage["context_percent"] = json!((used / window * 100.0).min(100.0));
+        }
+        let limits: Vec<Value> = ["primary", "secondary"]
+            .into_iter()
+            .filter_map(|name| {
+                let window = &payload["rate_limits"][name];
+                Some(json!({"minutes": window["window_minutes"].as_u64()?,
+                    "percent": window["used_percent"].as_f64()?, "resets_at": window["resets_at"]}))
+            })
+            .collect();
+        if !limits.is_empty() {
+            self.usage["limits"] = json!(limits);
+        }
+    }
+
     // Use canonical messages only. Event mirrors duplicate replies, and tool output,
     // instructions and reasoning must never become chat bubbles.
     fn codex_message(&mut self, root: &Value, seq: i64, timestamp: &str) {
@@ -209,6 +236,7 @@ impl ChatTranscript {
             match root["payload"]["type"].as_str() {
                 Some("task_started") => self.turn_active = Some(true),
                 Some("task_complete" | "turn_aborted") => self.turn_active = Some(false),
+                Some("token_count") => self.codex_usage(&root["payload"]),
                 _ => {}
             }
             return;
@@ -632,6 +660,23 @@ impl ChatTerminal {
         }
     }
 
+    /// `{context_percent?, limits?: [{minutes, percent, resets_at}]}`: from the transcript for
+    /// Codex, from what the status line kept for Claude. A window past its reset is dropped.
+    pub fn usage(&self, transcript: &ChatTranscript, now: i64) -> Value {
+        let mut usage = if self.agent == "claude" {
+            cmux_platform::paths::agent_usage_file(&self.session_id)
+                .and_then(|file| cmux_platform::filesystem::read_text_bounded(&file, 16 * 1024).ok())
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default()
+        } else {
+            transcript.usage.clone()
+        };
+        if let Some(limits) = usage.get_mut("limits").and_then(Value::as_array_mut) {
+            limits.retain(|limit| limit["resets_at"].as_i64().is_none_or(|at| at > now));
+        }
+        usage
+    }
+
     /// `ChatSessionDescriptor`; `since` and `last_activity_at` come from the transcript's mtime.
     pub fn descriptor(&self, last_activity: Option<&str>) -> Value {
         let mut state = Map::new();
@@ -973,5 +1018,24 @@ mod codex_mobile_tests {
             assert!(delta.appended.is_empty());
             assert_eq!(transcript.turn_active, Some(active));
         }
+    }
+
+    #[test]
+    fn codex_usage_keeps_the_last_report_and_drops_a_reset_window() {
+        let mut transcript = ChatTranscript::for_agent("codex");
+        for payload in [
+            json!({"type":"token_count","info":{"last_token_usage":{"total_tokens":50},"model_context_window":200},
+                "rate_limits":{"primary":{"used_percent":82.0,"window_minutes":300,"resets_at":100},
+                    "secondary":{"used_percent":31.0,"window_minutes":10080,"resets_at":900}}}),
+            json!({"type":"token_count","info":null,"rate_limits":null}),
+        ] {
+            let line = json!({"type":"event_msg","payload":payload});
+            transcript.feed(format!("{line}\n").as_bytes());
+        }
+        let terminal = ChatTerminal::from_value(&json!({"session_id":"s","agent":"codex",
+            "workspace_id":"w","terminal_id":"t"})).unwrap();
+        let week = json!({"minutes":10080,"percent":31.0,"resets_at":900});
+        assert_eq!(terminal.usage(&transcript, 50)["limits"].as_array().unwrap().len(), 2);
+        assert_eq!(terminal.usage(&transcript, 500), json!({"context_percent":25.0,"limits":[week]}));
     }
 }

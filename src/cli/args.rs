@@ -1460,6 +1460,12 @@ pub enum HookCommands {
         #[arg(long = "agent", value_name = "AGENT")]
         agent_flag: Option<String>,
     },
+    /// Keep the usage Claude Code gives its status line, then run the user's own status line
+    StatusLine {
+        /// Shell command of the status line that was configured before cmux
+        #[arg(long)]
+        then: Option<String>,
+    },
     /// Receive a Claude Code hook payload on stdin
     Claude {
         #[command(subcommand)]

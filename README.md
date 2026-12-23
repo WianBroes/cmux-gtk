@@ -167,6 +167,9 @@ cmux config validate                # check cmux.json against the schema
 cmux identify                       # instance info
 ```
 
+For Claude Code, setup also wraps your `statusLine` command: Claude reports context and plan limits
+only there, and cmux keeps them for the phone's chat. Your own status line still runs, unchanged.
+
 Agent hooks exist for Claude Code, Codex, Grok, OpenCode, Pi, OMP, Campfire, Amp, Cursor, Gemini CLI, Kiro, Antigravity, Hermes Agent, Kimi, Rovo Dev, GitHub Copilot, CodeBuddy, Factory Droid and Qoder. Setup keeps unrelated provider configuration and binds resume and notification events to the originating terminal. `cmux claude-teams` opens Claude Code teammates as native cmux panes.
 
 ### Browser
