@@ -1,4 +1,4 @@
-//! Agent conversations for the phone (upstream `mobile.chat.*`, iOS PR #22086): the Claude Code
+//! Agent conversations for the phone (upstream `mobile.chat.*`, iOS PR #22086): the Claude Code or Codex
 //! session a terminal's hooks bound to it (`surface.resume.set`) is read from its JSONL
 //! transcript, in the wire shapes of upstream `CmuxAgentChat` (`ChatMessage`,
 //! `ChatSessionDescriptor`, `ChatHistoryPage`, `ChatSessionEvent`).
@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Agents whose transcript the host can read, by resume `kind`.
-pub const AGENTS: &[&str] = &["claude"];
+pub const AGENTS: &[&str] = &["claude", "codex"];
 
 const USER_NOISE_PREFIXES: &[&str] = &["<command-name>", "<local-command", "<system-reminder"];
 const SUMMARY_ARGUMENT_KEYS: &[&str] = &[
@@ -41,9 +41,10 @@ pub struct Change {
     pub updated: Vec<Value>,
 }
 
-/// One Claude transcript, read incrementally from the byte offset where the last read stopped.
+/// One agent transcript, read incrementally from the byte offset where the last read stopped.
 #[derive(Default)]
-pub struct ClaudeTranscript {
+pub struct ChatTranscript {
+    codex: bool,
     messages: Vec<Value>,
     pending: HashMap<String, Vec<usize>>,
     next_seq: i64,
@@ -52,13 +53,17 @@ pub struct ClaudeTranscript {
     last_timestamp: Option<String>,
 }
 
-impl ClaudeTranscript {
+impl ChatTranscript {
+    pub fn for_agent(agent: &str) -> Self {
+        Self { codex: agent == "codex", ..Self::default() }
+    }
+
     /// Read what was written since the previous call; a file that shrank is read again whole.
     pub fn read_from(&mut self, path: &Path) -> std::io::Result<Change> {
         let mut file = std::fs::File::open(path)?;
         let length = file.metadata()?.len();
         if length < self.offset {
-            *self = Self::default();
+            *self = Self { codex: self.codex, ..Self::default() };
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
@@ -129,6 +134,10 @@ impl ClaudeTranscript {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("line-{seq}"));
+        if self.codex {
+            self.codex_message(root, seq, &timestamp);
+            return;
+        }
         let content = &root["message"]["content"];
         let mut emitted = 0;
         match root["type"].as_str() {
@@ -180,6 +189,34 @@ impl ClaudeTranscript {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Use canonical messages only. Event mirrors duplicate replies, and tool output,
+    // instructions and reasoning must never become chat bubbles.
+    fn codex_message(&mut self, root: &Value, seq: i64, timestamp: &str) {
+        let item = &root["payload"];
+        if root["type"] != "response_item" || item["type"] != "message" {
+            return;
+        }
+        let (user, kind) = match item["role"].as_str() {
+            Some("user") => (true, "input_text"),
+            Some("assistant") => (false, "output_text"),
+            _ => return,
+        };
+        let Some(parts) = item["content"].as_array() else { return };
+        let text = parts.iter()
+            .filter(|part| part["type"] == kind)
+            .filter_map(|part| part["text"].as_str())
+            .filter(|text| !user || !["<user_instructions", "<environment_context", "<permissions",
+                "<collaboration_mode", "<turn_aborted", "# AGENTS.md instructions", "<subagent_notification"]
+                .iter().any(|prefix| text.trim_start().starts_with(prefix)))
+            .collect::<Vec<_>>().join("\n");
+        let id = format!("line-{seq}");
+        if user {
+            self.user_prose(&text, &id, &mut 0, seq, timestamp);
+        } else {
+            self.agent_text("prose", &text, &id, &mut 0, seq, timestamp);
         }
     }
 
@@ -490,6 +527,39 @@ pub fn claude_transcript(
         .find(|path| path.is_file())
 }
 
+/// Codex nests rollout files by local creation date. Match the complete UUID,
+/// including for resumed threads whose current working directory changed.
+fn codex_transcript(config: Option<&str>, id: &str) -> Option<PathBuf> {
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    let home = config.map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
+    let root = home.join("sessions");
+    let suffix = format!("-{uuid}.jsonl");
+    let lookup = |dir: &Path| {
+        std::fs::read_dir(dir).ok()?.flatten().find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("rollout-") && name.ends_with(&suffix)
+                && entry.file_type().is_ok_and(|ty| ty.is_file())
+        }).map(|entry| entry.path())
+    };
+    // UUIDv7 encodes milliseconds. Try UTC first to avoid walking old sessions.
+    if uuid.get_version_num() == 7 {
+        let stamp = iso8601((uuid.as_u128() >> 80) as i64 / 1000);
+        if let Some(path) = lookup(&root.join(stamp[..10].replace('-', "/"))) {
+            return Some(path);
+        }
+    }
+    fn dirs(root: &Path) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(root).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|ty| ty.is_dir()))
+            .map(|e| e.path())
+    }
+    dirs(&root).flat_map(|year| dirs(&year)).flat_map(|month| dirs(&month))
+        .find_map(|day| lookup(&day))
+}
+
 /// One terminal running a readable agent session, as the GTK side reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatTerminal {
@@ -529,6 +599,7 @@ impl ChatTerminal {
 
     pub fn transcript(&self) -> Option<PathBuf> {
         match self.agent.as_str() {
+            "codex" => codex_transcript(self.config_dir.as_deref(), &self.session_id),
             "claude" => claude_transcript(
                 self.config_dir.as_deref(),
                 self.cwd.as_deref(),
@@ -613,7 +684,7 @@ mod tests {
     #[test]
     /// Prose, thinking and a Bash call become messages with one seq per line; the result folds in.
     fn claude_lines_become_messages_and_results_fold_in() {
-        let mut transcript = ClaudeTranscript::default();
+        let mut transcript = ChatTranscript::default();
         let change = transcript.feed(&lines(&[
             json!({"type": "user", "uuid": "u1", "timestamp": "2026-10-27T17:00:00.123Z",
                 "message": {"content": "liste les fichiers"}}),
@@ -648,7 +719,7 @@ mod tests {
     #[test]
     /// A line split across two reads is parsed once complete; noise, meta and sidechain lines are skipped.
     fn partial_lines_wait_and_noise_is_skipped() {
-        let mut transcript = ClaudeTranscript::default();
+        let mut transcript = ChatTranscript::default();
         let bytes = lines(&[
             json!({"type": "user", "message": {"content": "<command-name>/clear</command-name>"}}),
             json!({"type": "user", "isMeta": true, "message": {"content": "caveat"}}),
@@ -666,7 +737,7 @@ mod tests {
     #[test]
     /// Edits carry line counts; generic tools a summary; a failed result marks the tool failed.
     fn edits_and_generic_tools() {
-        let mut transcript = ClaudeTranscript::default();
+        let mut transcript = ChatTranscript::default();
         transcript.feed(&lines(&[
             json!({"type": "assistant", "uuid": "a1", "message": {"content": [
                 {"type": "tool_use", "id": "e", "name": "Edit",
@@ -693,7 +764,7 @@ mod tests {
     #[test]
     /// Pages walk back from the newest message; has_more says whether older ones remain.
     fn history_pages_walk_back() {
-        let mut transcript = ClaudeTranscript::default();
+        let mut transcript = ChatTranscript::default();
         let values: Vec<Value> = (0..5)
             .map(|n| json!({"type": "assistant", "uuid": format!("a{n}"), "message": {"content": format!("m{n}")}}))
             .collect();
@@ -719,7 +790,7 @@ mod tests {
             )
         };
         std::fs::write(&path, line("un")).unwrap();
-        let mut transcript = ClaudeTranscript::default();
+        let mut transcript = ChatTranscript::default();
         assert_eq!(transcript.read_from(&path).unwrap().appended.len(), 1);
         std::fs::write(&path, line("un") + &line("deux")).unwrap();
         let change = transcript.read_from(&path).unwrap();

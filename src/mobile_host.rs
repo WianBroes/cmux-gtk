@@ -1106,7 +1106,7 @@ async fn chat_call(
             let before = params["before_seq"].as_i64();
             let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
             tokio::task::spawn_blocking(move || {
-                let mut transcript = mobile_chat::ClaudeTranscript::default();
+                let mut transcript = mobile_chat::ChatTranscript::for_agent(&terminal.agent);
                 transcript
                     .read_from(&path)
                     .map(|_| transcript.page(before, limit))
@@ -1146,7 +1146,7 @@ async fn chat_call(
 struct FollowedChat {
     terminal: mobile_chat::ChatTerminal,
     path: Option<std::path::PathBuf>,
-    transcript: mobile_chat::ClaudeTranscript,
+    transcript: mobile_chat::ChatTranscript,
     /// The transcript was read once: later reads are news.
     caught_up: bool,
 }
@@ -1212,9 +1212,9 @@ async fn stream_chat_events(
                         ));
                     }
                     FollowedChat {
+                        transcript: mobile_chat::ChatTranscript::for_agent(&terminal.agent),
                         terminal,
                         path: None,
-                        transcript: Default::default(),
                         caught_up: false,
                     }
                 }

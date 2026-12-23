@@ -1100,7 +1100,7 @@ fn handle_socket_command_traced(
                             "terminal_id": surface,
                             "title": engine.surface_title(&surface).unwrap_or_default(),
                             "cwd": binding.cwd,
-                            "config_dir": binding.environment.get("CLAUDE_CONFIG_DIR"),
+                            "config_dir": binding.environment.get(if agent == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }),
                             "state": agent_state.unwrap_or("idle"),
                         }));
                     }
