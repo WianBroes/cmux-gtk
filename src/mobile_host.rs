@@ -1123,7 +1123,7 @@ async fn chat_call(
     };
     match method {
         "mobile.chat.session" => Ok(json!({"session": chat_descriptor(&terminal)})),
-        "mobile.chat.image" if terminal.agent == "codex" => {
+        "mobile.chat.image" => {
             let path = terminal.transcript().ok_or_else(|| failure("not_found", "Transcript not found"))?;
             let seq = params["seq"].as_u64().ok_or_else(|| failure("invalid_params", "Missing seq"))?;
             let index = params["index"].as_u64().unwrap_or_default() as usize;

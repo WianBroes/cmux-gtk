@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 /// Agents whose transcript the host can read, by resume `kind`.
 pub const AGENTS: &[&str] = &["claude", "codex"];
 
-const USER_NOISE_PREFIXES: &[&str] = &["<command-name>", "<local-command", "<system-reminder"];
+// `[Image: source: …]` names the host file of an image block, which the chat shows as an image.
+const USER_NOISE_PREFIXES: &[&str] =
+    &["<command-name>", "<local-command", "<system-reminder", "[Image: source: "];
 const SUMMARY_ARGUMENT_KEYS: &[&str] = &[
     "file_path",
     "notebook_path",
@@ -141,6 +143,7 @@ impl ChatTranscript {
         }
         let content = &root["message"]["content"];
         let mut emitted = 0;
+        let mut images = 0;
         match root["type"].as_str() {
             Some("user") if root["isMeta"].as_bool() != Some(true) => {
                 if let Some(text) = content.as_str() {
@@ -157,6 +160,12 @@ impl ChatTranscript {
                         ),
                         Some("tool_result") => self.tool_result(block, resolved),
                         _ => {}
+                    }
+                    let role = if block["type"] == "image" { "user" } else { "agent" };
+                    for _ in block_images(block) {
+                        self.push(&line_id, &mut emitted, seq, role, &timestamp,
+                            json!({"type": "image", "index": images}));
+                        images += 1;
                     }
                 }
             }
@@ -875,6 +884,28 @@ fn generated_images(root: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|p| p["image_url"].as_str()?.strip_prefix("data:image/png;base64,"))
 }
 
+/// Base64 images of one Claude content block: the block itself (sent by the user) or those a
+/// tool returned. Only the formats the preview can decode.
+fn block_images(block: &Value) -> impl Iterator<Item = &str> {
+    let returned = (block["type"] == "tool_result")
+        .then(|| block["content"].as_array())
+        .flatten();
+    std::iter::once(block)
+        .chain(returned.into_iter().flatten())
+        .filter(|part| part["type"] == "image" && part["source"]["type"] == "base64")
+        .filter(|part| {
+            matches!(part["source"]["media_type"].as_str(), Some("image/png" | "image/jpeg"))
+        })
+        .filter_map(|part| part["source"]["data"].as_str())
+}
+
+/// Images of a Claude user line, in the order `ChatTranscript::line` numbers them.
+fn claude_images(root: &Value) -> impl Iterator<Item = &str> {
+    let shown = root["type"] == "user" && root["isMeta"] != true && root["isSidechain"] != true;
+    let blocks = root["message"]["content"].as_array().filter(|_| shown);
+    blocks.into_iter().flatten().flat_map(block_images)
+}
+
 /// Re-read just the requested line from a bound terminal. Keep base64 out of
 /// both the timeline and subscription events, even for long-lived sessions.
 pub fn image_page(path: &Path, seq: u64, index: usize, preview: bool, offset: usize) -> Option<Value> {
@@ -888,13 +919,14 @@ pub fn image_page(path: &Path, seq: u64, index: usize, preview: bool, offset: us
     file.take(MAX_LINE_BYTES as u64 + 1).read_until(b'\n', &mut line).ok()?;
     if line.last() != Some(&b'\n') { return None; }
     let root: Value = serde_json::from_slice(&line).ok()?;
-    let encoded = generated_images(&root).nth(index)?;
+    let encoded = generated_images(&root).chain(claude_images(&root)).nth(index)?;
     if preview {
         let bytes = STANDARD.decode(encoded).ok()?;
-        let reader = image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+        let format = image::guess_format(&bytes).ok()?;
+        let reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
         let (w,h) = reader.into_dimensions().ok()?;
         if u64::from(w) * u64::from(h) > 16_000_000 { return None; }
-        let bitmap = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?;
+        let bitmap = image::load_from_memory_with_format(&bytes, format).ok()?;
         let small = bitmap.thumbnail(640, 640).to_rgb8();
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 86).encode_image(&small).ok()?;

@@ -1,5 +1,6 @@
 """Run with only loopback in an isolated network namespace and a disposable XDG runtime."""
 
+import base64
 import os
 import json
 import socket
@@ -8,8 +9,24 @@ import time
 import tempfile
 import uuid
 import shlex
+import zlib
 from pathlib import Path
 from linux_app import running_app
+
+
+def png(width, height):
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = (b"\0" + b"\xc0\x40\x10" * width) * height
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
 
 
 def main():
@@ -96,6 +113,8 @@ def main():
                 ).encode()
                 s.sendall(struct.pack(">I", len(data)) + data)
                 reply = read()
+                while reply.get("kind") == "event":
+                    reply = read()
                 assert "result" in reply, reply
                 return reply["result"]
 
@@ -164,6 +183,72 @@ def main():
                 event = read()
             assert "premier message" in str(event), event
             print("PASS first prompt reaches an open chat")
+
+            def block(media, data):
+                return dict(
+                    type="image",
+                    source=dict(
+                        type="base64",
+                        media_type=media,
+                        data=base64.b64encode(data).decode(),
+                    ),
+                )
+
+            def claude_line(role, content):
+                with (projects / f"{claude}.jsonl").open("a") as f:
+                    line = dict(
+                        type=role,
+                        uuid=str(uuid.uuid4()),
+                        timestamp="2026-12-23T12:00:01Z",
+                        message=dict(role=role, content=content),
+                    )
+                    print(json.dumps(line), file=f)
+
+            def next_image():
+                while True:
+                    event = read()["payload"]["event"]
+                    for message in event.get("messages", []):
+                        if message["kind"]["type"] == "image":
+                            return message
+
+            def fetch(message, preview):
+                data, more = b"", True
+                offset = 0
+                while more:
+                    page = call(
+                        "chat.image",
+                        session_id=claude,
+                        seq=message["seq"],
+                        index=message["kind"]["index"],
+                        preview=preview,
+                        offset=offset,
+                    )
+                    data += base64.b64decode(page["data"])
+                    offset += len(page["data"])
+                    more = page["more"]
+                return data
+
+            sent = png(900, 300)
+            text = dict(type="text", text="[Image #1] regarde")
+            source = dict(type="text", text="[Image: source: /tmp/capture.png]")
+            claude_line("user", [text, block("image/png", sent), source])
+            message = next_image()
+            assert message["role"] == "user", message
+            assert fetch(message, False) == sent
+            jpeg = fetch(message, True)
+            assert jpeg[:3] == b"\xff\xd8\xff", jpeg[:8]
+            tool = dict(type="tool_use", id="t1", name="Read", input=dict(file_path="a"))
+            claude_line("assistant", [tool])
+            shown = [block("image/jpeg", jpeg)]
+            result = dict(type="tool_result", tool_use_id="t1", content=shown)
+            claude_line("user", [result])
+            message = next_image()
+            assert message["role"] == "agent", message
+            assert fetch(message, False) == jpeg
+            assert fetch(message, True)[:3] == b"\xff\xd8\xff"
+            history = str(call("chat.history", session_id=claude))
+            assert "regarde" in history and "/tmp/capture.png" not in history, history
+            print("PASS Claude images, sent and from tools, preview and original")
 
 
 if __name__ == "__main__":
