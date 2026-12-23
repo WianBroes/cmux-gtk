@@ -317,7 +317,7 @@ fn json_provider(name: &str) -> Option<JsonProvider> {
 }
 
 /// Quote one literal argument for a POSIX hook command, including embedded apostrophes.
-pub(super) fn shell_argument(value: &str) -> String {
+fn shell_argument(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

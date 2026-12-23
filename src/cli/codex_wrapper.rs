@@ -2,20 +2,12 @@
 //! hooks in a shared app-server daemon that keeps the environment of the shell that started it,
 //! so an installed hook cannot tell which terminal a session belongs to. Any launch override makes
 //! Codex run embedded in the terminal instead ("a command-line configuration override requires
-//! embedded mode"): the wrapper adds `--enable hooks` and, for each event whose cmux hook is not
-//! installed, a `-c hooks.<Event>` that carries this terminal's route.
+//! embedded mode"): the wrapper adds `--enable hooks`, nothing else. Unlike upstream it injects no
+//! hook, since that takes `--dangerously-bypass-hook-trust`, which also runs a repository's hooks
+//! unreviewed. The hooks come from `cmux hooks setup codex` and keep Codex's own review.
 use super::CliError;
-use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-
-/// Codex events and the `cmux hooks codex` subcommand that handles each (as `hooks setup`).
-const EVENTS: [(&str, &str); 4] = [
-    ("SessionStart", "session-start"),
-    ("UserPromptSubmit", "prompt-submit"),
-    ("SessionEnd", "session-end"),
-    ("Stop", "stop"),
-];
 
 /// Upstream's `codex_known_subcommand` list; of these only exec, e, resume and fork start a session.
 const SUBCOMMANDS: &[&str] = &[
@@ -53,53 +45,10 @@ fn real_codex(search_path: &OsStr, shim: Option<&Path>) -> Option<PathBuf> {
         .find(|candidate| shim.is_none() || std::fs::canonicalize(candidate).ok() != shim)
 }
 
-/// Whether the user's Codex hooks file already runs `cmux hooks codex <subcommand>` for `event`.
-fn installed(hooks: &Value, event: &str, subcommand: &str) -> bool {
-    let needle = format!(" hooks codex {subcommand}");
-    hooks["hooks"][event].as_array().is_some_and(|groups| {
-        groups.iter().any(|group| {
-            group["hooks"].as_array().is_some_and(|handlers| {
-                handlers.iter().any(|handler| {
-                    handler["command"]
-                        .as_str()
-                        .is_some_and(|command| command.trim_end().ends_with(&needle))
-                })
-            })
-        })
-    })
-}
-
-/// Arguments placed before the user's: embedded mode, then this terminal's route for each event
-/// the installed hooks do not cover (installed ones run in the terminal's environment once embedded).
-fn launch_args(route: &[(&str, String)], cmux: &str, hooks: &Value) -> Vec<String> {
-    let prefix = route
-        .iter()
-        .map(|(key, value)| format!("{key}={}", super::hooks::shell_argument(value)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let injected: Vec<String> = EVENTS
-        .iter()
-        .filter(|(event, subcommand)| !installed(hooks, event, subcommand))
-        .flat_map(|(event, subcommand)| {
-            let command = format!(
-                "env {prefix} {} hooks codex {subcommand}",
-                super::hooks::shell_argument(cmux)
-            );
-            // A JSON string is a valid TOML basic string.
-            let command = Value::String(command).to_string();
-            [
-                "-c".to_owned(),
-                format!("hooks.{event}=[{{hooks=[{{type=\"command\",command={command},timeout=5}}]}}]"),
-            ]
-        })
-        .collect();
-    let mut args = vec!["--enable".to_owned(), "hooks".to_owned()];
-    if !injected.is_empty() {
-        // As upstream: the generated session hooks would otherwise wait for review in `/hooks`.
-        args.push("--dangerously-bypass-hook-trust".to_owned());
-    }
-    args.extend(injected);
-    args
+/// Arguments for the real Codex: the user's, after the one that keeps a session in this terminal.
+fn launch_args(bind: bool, args: &[OsString]) -> Vec<OsString> {
+    let embedded = ["--enable", "hooks"].into_iter().filter(|_| bind).map(OsString::from);
+    embedded.chain(args.iter().cloned()).collect()
 }
 
 /// `cmux codex-wrapper <args>`: the target of the `codex` shim in cmux terminals. Outside cmux,
@@ -110,29 +59,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let codex = real_codex(&search_path, shims.as_deref())
         .ok_or_else(|| CliError::Command("codex not found in PATH".into()))?;
     let mut command = std::process::Command::new(&codex);
-    let surface = std::env::var("CMUX_SURFACE_ID").ok().filter(|_| {
-        std::env::var_os("CMUX_CODEX_HOOKS_DISABLED").as_deref() != Some(OsStr::new("1"))
-            && starts_session(args)
-    });
-    if let Some(surface) = surface {
-        let mut route = vec![("CMUX_SURFACE_ID", surface)];
-        for key in ["CMUX_WORKSPACE_ID", "CMUX_SOCKET", "CMUX_SOCKET_PATH"] {
-            if let Ok(value) = std::env::var(key) {
-                route.push((key, value));
-            }
-        }
-        let hooks_file = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-            .map(|home| home.join("hooks.json"));
-        let hooks = hooks_file
-            .and_then(|file| std::fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
-        let cmux = std::env::current_exe().map_err(|error| CliError::Command(error.to_string()))?;
-        command.args(launch_args(&route, &cmux.to_string_lossy(), &hooks));
-    }
-    command.args(args);
+    let bind = std::env::var_os("CMUX_SURFACE_ID").is_some()
+        && std::env::var_os("CMUX_CODEX_HOOKS_DISABLED").as_deref() != Some(OsStr::new("1"))
+        && starts_session(args);
+    command.args(launch_args(bind, args));
     let error = cmux_platform::process::replace_current(&mut command);
     Err(CliError::Command(format!("run {}: {error}", codex.display())))
 }
@@ -163,7 +93,6 @@ pub(super) fn under_codex_daemon() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn words(text: &str) -> Vec<OsString> {
         text.split_whitespace().map(OsString::from).collect()
@@ -180,27 +109,9 @@ mod tests {
     }
 
     #[test]
-    fn injects_only_events_not_installed_with_the_route() {
-        let route = [("CMUX_SURFACE_ID", "s-1".to_owned()), ("CMUX_SOCKET", "/r/c.sock".to_owned())];
-        let installed = json!({"hooks": {
-            "Stop": [{"hooks": [{"type": "command", "command": "'/bin/cmux' hooks codex stop"}]}],
-            "SessionStart": [{"hooks": [{"type": "command", "command": "other-tool"}]}]
-        }});
-        let args = launch_args(&route, "/opt/cmux", &installed);
-        assert_eq!(args[..3], ["--enable", "hooks", "--dangerously-bypass-hook-trust"]);
-        let injected: Vec<_> = args.iter().filter(|arg| arg.starts_with("hooks.")).collect();
-        assert_eq!(injected.len(), 3, "{args:?}");
-        assert!(!injected.iter().any(|arg| arg.starts_with("hooks.Stop=")));
-        let start = injected.iter().find(|arg| arg.starts_with("hooks.SessionStart=")).unwrap();
-        assert!(start.contains(r#"command="env CMUX_SURFACE_ID='s-1' CMUX_SOCKET='/r/c.sock' '/opt/cmux' hooks codex session-start""#), "{start}");
-    }
-
-    #[test]
-    fn all_installed_still_forces_embedded_mode() {
-        let all = json!({"hooks": EVENTS.iter().map(|(event, sub)| {
-            (event.to_string(), json!([{"hooks": [{"command": format!("cmux hooks codex {sub}")}]}]))
-        }).collect::<serde_json::Map<_, _>>()});
-        assert_eq!(launch_args(&[("CMUX_SURFACE_ID", "s".into())], "/c", &all), ["--enable", "hooks"]);
+    fn a_session_is_embedded_and_keeps_hook_review() {
+        assert_eq!(launch_args(true, &words("resume --last")), words("--enable hooks resume --last"));
+        assert_eq!(launch_args(false, &words("login")), words("login"));
     }
 
     #[test]
