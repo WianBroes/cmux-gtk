@@ -2159,6 +2159,9 @@ fn claude_permission_request(client: &mut SocketClient) -> Result<String, CliErr
     report_agent_hook(client, "claude", &payload, Some(&id), &surface);
     let mut event = feed_event("claude", &payload, Some(&id), &surface);
     event["_opencode_request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    if let Some(suggestions) = payload.get("permission_suggestions") {
+        event["permission_suggestions"] = suggestions.clone();
+    }
     let result = client.call(
         "feed.push",
         json!({"event": event, "wait_timeout_seconds": PERMISSION_DECISION_WAIT_SECS}),

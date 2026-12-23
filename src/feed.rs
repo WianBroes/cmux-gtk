@@ -38,6 +38,8 @@ struct Item {
     /// Blocking decisions (`permissionRequest`, `exitPlan`, `question`) only.
     request_id: Option<String>,
     tool_input_value: Option<Value>,
+    /// What "always" would apply; empty when the agent offers nothing to persist.
+    permission_suggestions: Vec<Value>,
     decision: Option<Value>,
     resolved_at_ms: Option<u64>,
 }
@@ -153,6 +155,13 @@ impl Item {
                     self.tool_input.as_deref(),
                     PREVIEW_LIMIT,
                 );
+                // Always present while pending: an absent field means a host too old to tell.
+                if self.status == "pending" {
+                    row.insert(
+                        "permission_suggestions".to_string(),
+                        json!(self.permission_suggestions),
+                    );
+                }
             }
             "exitPlan" => {
                 insert_optional(&mut row, "request_id", self.request_id.as_deref());
@@ -427,6 +436,11 @@ impl FeedStore {
             full_text,
             request_id,
             tool_input_value,
+            permission_suggestions: event
+                .get("permission_suggestions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
             decision: None,
             resolved_at_ms: None,
         });
@@ -1081,6 +1095,25 @@ mod tests {
         assert_eq!(row["decision"]["mode"], "once");
         assert_eq!(store.reply(&request_id, decision, 3_000), Err("not_pending"));
         assert!(store.wait_for(&id).is_none());
+    }
+
+    /// Phones learn what "always" would apply, or that it would apply nothing.
+    #[test]
+    fn pending_permission_exposes_its_suggestions() {
+        let mut store = FeedStore::new(10);
+        let suggestions = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "npm config *"}]}]);
+        let mut event = permission_event("s1", "Bash", json!({"command": "npm config get cache"}));
+        event["permission_suggestions"] = suggestions.clone();
+        store.ingest(&event, 1_000);
+        assert_eq!(store.list(10)["items"][0]["permission_suggestions"], suggestions);
+        store.reply("req-s1-Bash", json!({"kind": "permission", "mode": "always"}), 2_000).unwrap();
+        assert!(store.list(10)["items"][0].get("permission_suggestions").is_none());
+
+        let mut event = permission_event("s2", "Bash", json!({"command": "ls"}));
+        event["permission_suggestions"] = Value::Null;
+        store.ingest(&event, 3_000);
+        assert_eq!(store.list(10)["items"][0]["permission_suggestions"], json!([]));
     }
 
     /// A decision of another kind cannot answer the request.
